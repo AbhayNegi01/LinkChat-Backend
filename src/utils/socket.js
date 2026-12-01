@@ -1,47 +1,186 @@
-import "../config.js";
 import { Server } from "socket.io";
-import http from "http";
-import express from "express";
+import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
+import { config } from "../config.js";
+import { User } from "../models/user.model.js";
+import { Conversation } from "../models/conversation.model.js";
 
-const app = express();
-const server = http.createServer(app);
+let io = null;
+const userSockets = new Map(); // userId (string) -> Set<socketId>
 
-// console.log("socket cors: ",process.env.CORS_ORIGIN)
+const parseCookieHeader = (cookieHeader) => {
+    const cookies = {};
+    if (!cookieHeader || typeof cookieHeader !== "string") {
+        return cookies;
+    }
 
-const io = new Server(server, {
-    cors: {
-        origin: process.env.CORS_ORIGIN,
-    },
-})
+    for (const part of cookieHeader.split(";")) {
+        const idx = part.indexOf("=");
+        if (idx === -1) continue;
+        const key = part.slice(0, idx).trim();
+        const rawVal = part.slice(idx + 1).trim();
+        if (!key) continue;
+        try {
+            cookies[key] = decodeURIComponent(rawVal);
+        } catch {
+            cookies[key] = rawVal;
+        }
+    }
 
-export function getReceiverSocketId(userId) {
-    return userSocketMap[userId];
-}
+    return cookies;
+};
 
-//to store online users
-const userSocketMap = {}; //{userId: socketId}
+export const getOnlineUserIds = () => Array.from(userSockets.keys());
 
-io.on("connection", (socket) => {
-    console.log("A user connected", socket.id);
+export const isUserOnline = (userId) => userSockets.has(String(userId));
 
-    // console.log("Socket Handshake: ", socket.handshake.query);
-    const userId = socket.handshake.query.userId;
-    // console.log("User Id",userId)
-    if(userId) userSocketMap[userId] = socket.id;
+export const getReceiverSocketIds = (userId) => {
+    const sockets = userSockets.get(String(userId));
+    return sockets ? Array.from(sockets) : [];
+};
 
-    // io.emit() is used to send events to all the connected clients 
-    io.emit("getOnlineUsers", Object.keys(userSocketMap));
+export const getReceiverSocketId = (userId) => {
+    const ids = getReceiverSocketIds(userId);
+    return ids[0];
+};
 
-    socket.on("disconnect", () => {
-        console.log("A user disconnected", socket.id);
-        delete userSocketMap[userId];
-        
-        io.emit("getOnlineUsers", Object.keys(userSocketMap));
-    })
-})
+export const emitToUser = (userId, event, payload) => {
+    if (!io || !userId) return;
+    io.to(`user:${String(userId)}`).emit(event, payload);
+};
 
-export {
-    io,
-    app,
-    server
-}
+export const emitToConversation = (conversationId, event, payload) => {
+    if (!io || !conversationId) return;
+    io.to(`conversation:${String(conversationId)}`).emit(event, payload);
+};
+
+export const joinUserSocketsToConversation = (userId, conversationId) => {
+    if (!io || !userId || !conversationId) return;
+    io.in(`user:${String(userId)}`).socketsJoin(`conversation:${String(conversationId)}`);
+};
+
+export const getIO = () => io;
+
+export const initSocket = (server) => {
+    io = new Server(server, {
+        cors: {
+            origin: config.corsOrigins,
+            credentials: true,
+        },
+        pingTimeout: 60000,
+    });
+
+    io.use(async (socket, next) => {
+        try {
+            const cookies = parseCookieHeader(socket.handshake.headers?.cookie);
+            const token =
+                cookies.accessToken ||
+                socket.handshake.auth?.token ||
+                socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, "");
+
+            if (!token) {
+                return next(new Error("Unauthorized: missing access token"));
+            }
+
+            const decoded = jwt.verify(token, config.accessTokenSecret);
+            const user = await User.findById(decoded?._id)
+                .select("-password -refreshToken")
+                .lean();
+
+            if (!user) {
+                return next(new Error("Unauthorized: user not found"));
+            }
+
+            socket.user = user;
+            socket.userId = String(user._id);
+            return next();
+        } catch {
+            return next(new Error("Unauthorized: invalid or expired token"));
+        }
+    });
+
+    io.on("connection", async (socket) => {
+        const userId = socket.userId;
+
+        if (!userSockets.has(userId)) {
+            userSockets.set(userId, new Set());
+        }
+        userSockets.get(userId).add(socket.id);
+
+        socket.join(`user:${userId}`);
+
+        try {
+            const conversations = await Conversation.find({
+                "participants.user": userId,
+            })
+                .select("_id")
+                .lean();
+
+            for (const conv of conversations) {
+                socket.join(`conversation:${String(conv._id)}`);
+            }
+        } catch (error) {
+            console.warn("Socket room sync failed:", error?.message || error);
+        }
+
+        io.emit("getOnlineUsers", getOnlineUserIds());
+
+        socket.on("conversation:join", async ({ conversationId } = {}) => {
+            if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) {
+                return;
+            }
+            const isMember = await Conversation.exists({
+                _id: conversationId,
+                "participants.user": userId,
+            });
+            if (isMember) {
+                socket.join(`conversation:${String(conversationId)}`);
+            }
+        });
+
+        const handleTyping = async (eventName, { conversationId } = {}) => {
+            if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) {
+                return;
+            }
+            const roomName = `conversation:${String(conversationId)}`;
+            if (!socket.rooms.has(roomName)) {
+                const isMember = await Conversation.exists({
+                    _id: conversationId,
+                    "participants.user": userId,
+                });
+                if (!isMember) return;
+                socket.join(roomName);
+            }
+
+            socket.to(roomName).emit(eventName, {
+                conversationId: String(conversationId),
+                userId,
+                fullName: socket.user.fullName,
+            });
+        };
+
+        socket.on("typing:start", (payload) => handleTyping("typing:start", payload));
+        socket.on("typing:stop", (payload) => handleTyping("typing:stop", payload));
+
+        socket.on("disconnect", async () => {
+            const sockets = userSockets.get(userId);
+            if (sockets) {
+                sockets.delete(socket.id);
+                if (sockets.size === 0) {
+                    userSockets.delete(userId);
+                    const lastSeen = new Date();
+                    try {
+                        await User.findByIdAndUpdate(userId, { lastSeen });
+                    } catch (error) {
+                        console.warn("Failed updating lastSeen:", error?.message || error);
+                    }
+                    io.emit("user:offline", { userId, lastSeen: lastSeen.toISOString() });
+                }
+            }
+
+            io.emit("getOnlineUsers", getOnlineUserIds());
+        });
+    });
+
+    return io;
+};

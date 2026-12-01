@@ -1,39 +1,40 @@
-import './config.js';
-import express from 'express';
-import connectDB from "./db/index.js"
-import cors from "cors";
-import cookieParser from "cookie-parser";
-import errorHandler from "./middlewares/error.middleware.js";
-import { app, server } from "./utils/socket.js"
+import http from "http";
+import mongoose from "mongoose";
+import { config, validateEnv } from "./config.js";
+import connectDB from "./db/index.js";
+import { createApp } from "./app.js";
+import { initSocket } from "./utils/socket.js";
 
-// console.log("app cors: ",process.env.CORS_ORIGIN)
+validateEnv();
 
-app.use(cors({
-    origin: process.env.CORS_ORIGIN,
-    credentials: true
-}));
+const app = createApp();
+const server = http.createServer(app);
+initSocket(server);
 
-app.use(express.json({ limit: '10mb' }));
-app.use(cookieParser());
+const startServer = async () => {
+    try {
+        await connectDB();
+        server.listen(config.port, () => {
+            console.log(`Server is running at PORT: ${config.port}`);
+        });
+    } catch (error) {
+        console.error("MongoDB connection failed:", error);
+        process.exit(1);
+    }
+};
 
-//routes import
-import userRouter from "./routes/user.route.js"
-import messageRouter from "./routes/message.route.js"
+const shutdown = async (signal) => {
+    console.log(`${signal} received, shutting down gracefully...`);
+    server.close(async () => {
+        try {
+            await mongoose.connection.close();
+        } finally {
+            process.exit(0);
+        }
+    });
+};
 
-//routes declaration
-app.use("/api/v1/user", userRouter)
-app.use("/api/v1/message", messageRouter)
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-//errorHandler
-app.use(errorHandler)
-
-connectDB()
-
-.then(() => {
-    server.listen(process.env.PORT || 8000, () => {
-        console.log(`⚙️  Server is running at PORT: ${process.env.PORT}`);
-    })
-})
-.catch((error) => {
-    console.log("❌  MongoDB connection failed !!!", error)
-})
+startServer();
