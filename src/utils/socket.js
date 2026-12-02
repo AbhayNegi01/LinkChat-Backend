@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { config } from "../config.js";
 import { User } from "../models/user.model.js";
 import { Conversation } from "../models/conversation.model.js";
+import { Message } from "../models/message.model.js";
 
 let io = null;
 const userSockets = new Map(); // userId (string) -> Set<socketId>
@@ -61,6 +62,43 @@ export const joinUserSocketsToConversation = (userId, conversationId) => {
 
 export const getIO = () => io;
 
+export const markPendingMessagesDelivered = async (userId, conversationIds) => {
+    if (!userId || !Array.isArray(conversationIds) || conversationIds.length === 0) {
+        return [];
+    }
+
+    const pendingFilter = {
+        conversationId: { $in: conversationIds },
+        senderId: { $ne: userId },
+        deliveredTo: { $ne: userId },
+        deletedForEveryone: { $ne: true },
+    };
+
+    const affectedConvIds = await Message.distinct("conversationId", pendingFilter);
+    if (!Array.isArray(affectedConvIds) || affectedConvIds.length === 0) {
+        return [];
+    }
+
+    await Message.updateMany(
+        {
+            ...pendingFilter,
+            conversationId: { $in: affectedConvIds },
+        },
+        {
+            $addToSet: { deliveredTo: userId },
+        }
+    );
+
+    for (const convId of affectedConvIds) {
+        emitToConversation(convId, "messages:delivered", {
+            conversationId: String(convId),
+            userId: String(userId),
+        });
+    }
+
+    return affectedConvIds.map(String);
+};
+
 export const initSocket = (server) => {
     io = new Server(server, {
         cors: {
@@ -116,9 +154,12 @@ export const initSocket = (server) => {
                 .select("_id")
                 .lean();
 
-            for (const conv of conversations) {
-                socket.join(`conversation:${String(conv._id)}`);
+            const convIds = conversations.map((c) => c._id);
+            for (const convId of convIds) {
+                socket.join(`conversation:${String(convId)}`);
             }
+
+            await markPendingMessagesDelivered(userId, convIds);
         } catch (error) {
             console.warn("Socket room sync failed:", error?.message || error);
         }

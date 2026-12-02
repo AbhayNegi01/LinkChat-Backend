@@ -10,6 +10,8 @@ import {
 } from "../utils/socket.js";
 
 const PARTICIPANT_USER_FIELDS = "fullName email profilePic bio lastSeen createdAt";
+export const LAST_MESSAGE_SELECT =
+    "senderId receiverId text image attachments isEdited deletedForEveryone deletedFor isForwarded createdAt deliveredTo readBy";
 
 export const formatConversationForUser = (conversation, currentUserId) => {
     const conv = conversation.toObject ? conversation.toObject() : conversation;
@@ -38,6 +40,30 @@ export const formatConversationForUser = (conversation, currentUserId) => {
             ? formattedParticipants.find((p) => String(p._id) !== meId) || null
             : null;
 
+    let lastMessage = conv.lastMessage || null;
+    if (lastMessage) {
+        const deletedForMe = (lastMessage.deletedFor || []).some(
+            (uid) => String(uid) === meId
+        );
+        if (deletedForMe) {
+            lastMessage = {
+                _id: lastMessage._id,
+                senderId: lastMessage.senderId,
+                text: "Message removed",
+                deletedForMe: true,
+                createdAt: lastMessage.createdAt,
+            };
+        } else if (lastMessage.deletedForEveryone) {
+            lastMessage = {
+                _id: lastMessage._id,
+                senderId: lastMessage.senderId,
+                text: "",
+                deletedForEveryone: true,
+                createdAt: lastMessage.createdAt,
+            };
+        }
+    }
+
     return {
         _id: conv._id,
         type: conv.type,
@@ -46,7 +72,7 @@ export const formatConversationForUser = (conversation, currentUserId) => {
         groupDescription: conv.groupDescription || "",
         participants: formattedParticipants,
         otherParticipant,
-        lastMessage: conv.lastMessage || null,
+        lastMessage,
         lastMessageAt: conv.lastMessageAt,
         unreadCount: myEntry?.unreadCount || 0,
         pinned: Boolean(myEntry?.pinned),
@@ -58,12 +84,12 @@ export const formatConversationForUser = (conversation, currentUserId) => {
     };
 };
 
-const populateConversationQuery = (query) =>
+export const populateConversationQuery = (query) =>
     query
         .populate("participants.user", PARTICIPANT_USER_FIELDS)
         .populate({
             path: "lastMessage",
-            select: "senderId receiverId text image createdAt deliveredTo readBy",
+            select: LAST_MESSAGE_SELECT,
         });
 
 export const assertConversationMember = async (conversationId, userId) => {
@@ -111,7 +137,6 @@ export const findOrCreateDirectConversation = async (currentUserId, targetUserId
                 lastMessageAt: new Date(),
             });
 
-            // Backfill any legacy v1 direct messages between these two users
             await Message.updateMany(
                 {
                     conversationId: { $exists: false },
@@ -209,6 +234,7 @@ export const markConversationAsRead = async (conversationId, userId) => {
         {
             conversationId,
             senderId: { $ne: userId },
+            deletedFor: { $ne: userId },
             "readBy.userId": { $ne: userId },
         },
         {
@@ -241,18 +267,68 @@ export const markConversationAsRead = async (conversationId, userId) => {
     return formatConversationForUser(updated, userId);
 };
 
-export const getConversationSharedMedia = async (conversationId, userId, { limit = 50 } = {}) => {
+export const getConversationSharedMedia = async (
+    conversationId,
+    userId,
+    { limit = 50 } = {}
+) => {
     await assertConversationMember(conversationId, userId);
 
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 
-    return Message.find({
+    const messagesWithAssets = await Message.find({
         conversationId,
-        image: { $exists: true, $nin: [null, ""] },
+        deletedForEveryone: { $ne: true },
+        deletedFor: { $ne: userId },
+        $or: [
+            { image: { $exists: true, $nin: [null, ""] } },
+            { "attachments.0": { $exists: true } },
+        ],
     })
         .sort({ createdAt: -1 })
         .limit(safeLimit)
-        .select("_id senderId image createdAt")
+        .select("_id senderId image attachments createdAt")
         .populate("senderId", "fullName profilePic")
         .lean();
+
+    const media = [];
+    const files = [];
+
+    for (const msg of messagesWithAssets) {
+        if (msg.image) {
+            media.push({
+                _id: `${msg._id}-img`,
+                messageId: msg._id,
+                image: msg.image,
+                senderId: msg.senderId,
+                createdAt: msg.createdAt,
+            });
+        }
+
+        for (const [idx, att] of (msg.attachments || []).entries()) {
+            if (att.resourceType === "image") {
+                media.push({
+                    _id: `${msg._id}-att-${idx}`,
+                    messageId: msg._id,
+                    image: att.url,
+                    name: att.name,
+                    senderId: msg.senderId,
+                    createdAt: msg.createdAt,
+                });
+            } else {
+                files.push({
+                    _id: `${msg._id}-file-${idx}`,
+                    messageId: msg._id,
+                    url: att.url,
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    size: att.size,
+                    senderId: msg.senderId,
+                    createdAt: msg.createdAt,
+                });
+            }
+        }
+    }
+
+    return { media, files };
 };
