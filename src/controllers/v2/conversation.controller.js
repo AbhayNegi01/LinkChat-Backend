@@ -52,11 +52,13 @@ export const markConversationReadV2 = asyncHandler(async (req, res) => {
 export const getSharedMediaV2 = asyncHandler(async (req, res) => {
     const { conversationId } = req.params;
     const { limit } = req.query || {};
-    const media = await getConversationSharedMedia(conversationId, req.user._id, {
-        limit,
-    });
+    const { media, files } = await getConversationSharedMedia(
+        conversationId,
+        req.user._id,
+        { limit }
+    );
 
     return res
         .status(200)
-        .json(new ApiResponse(200, { media }, "Shared media fetched."));
+        .json(new ApiResponse(200, { media, files }, "Shared media fetched."));
 });

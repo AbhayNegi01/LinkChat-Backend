@@ -6,7 +6,9 @@ process.env.REFRESH_TOKEN_SECRET = process.env.REFRESH_TOKEN_SECRET || "test-ref
 process.env.MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017/linkchat_test";
 
 const { sanitizeRequest } = await import("../src/middlewares/sanitize.middleware.js");
-const { validateBase64Image } = await import("../src/utils/cloudinary.js");
+const { validateBase64Image, validateBase64Attachment } = await import(
+    "../src/utils/cloudinary.js"
+);
 const {
     assertEmail,
     assertRequiredString,
@@ -56,6 +58,32 @@ test("validateBase64Image validates MIME type and size", () => {
 
     assert.throws(
         () => validateBase64Image(onePxPng, { maxBytes: 10 }),
+        (err) => err instanceof ApiError && err.statusCode === 400
+    );
+});
+
+test("validateBase64Attachment validates document MIME types and sanitizes filenames", () => {
+    const samplePdf = "data:application/pdf;base64,JVBERi0xLjQK";
+    const info = validateBase64Attachment(samplePdf, {
+        fileName: "../../notes<script>.pdf",
+        maxBytes: 1024,
+    });
+    assert.equal(info.mimeType, "application/pdf");
+    assert.equal(info.isImage, false);
+    assert.equal(info.name, "notes_script_.pdf");
+
+    const sampleTxt = "data:text/plain;charset=utf-8;base64,SGVsbG8=";
+    const txtInfo = validateBase64Attachment(sampleTxt, {
+        fileName: "readme.txt",
+        maxBytes: 1024,
+    });
+    assert.equal(txtInfo.mimeType, "text/plain");
+
+    assert.throws(
+        () =>
+            validateBase64Attachment("data:text/html;base64,PGh0bWw+", {
+                fileName: "evil.html",
+            }),
         (err) => err instanceof ApiError && err.statusCode === 400
     );
 });

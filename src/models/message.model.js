@@ -15,6 +15,57 @@ const readReceiptSchema = new Schema(
     { _id: false }
 );
 
+const attachmentSchema = new Schema(
+    {
+        url: {
+            type: String,
+            required: true,
+        },
+        publicId: {
+            type: String,
+            select: false,
+        },
+        name: {
+            type: String,
+            required: true,
+            trim: true,
+            maxlength: 200,
+        },
+        mimeType: {
+            type: String,
+            required: true,
+        },
+        size: {
+            type: Number,
+            required: true,
+            min: 0,
+        },
+        resourceType: {
+            type: String,
+            enum: ["image", "raw"],
+            default: "raw",
+        },
+    },
+    { _id: false }
+);
+
+const reactionSchema = new Schema(
+    {
+        emoji: {
+            type: String,
+            required: true,
+            trim: true,
+            maxlength: 16,
+        },
+        userId: {
+            type: Schema.Types.ObjectId,
+            ref: "User",
+            required: true,
+        },
+    },
+    { _id: false }
+);
+
 const messageSchema = new Schema(
     {
         conversationId: {
@@ -44,6 +95,50 @@ const messageSchema = new Schema(
         imagePublicId: {
             type: String,
             select: false,
+        },
+        attachments: {
+            type: [attachmentSchema],
+            default: [],
+        },
+        replyTo: {
+            type: Schema.Types.ObjectId,
+            ref: "Message",
+            default: null,
+        },
+        forwardedFrom: {
+            type: Schema.Types.ObjectId,
+            ref: "Message",
+            default: null,
+        },
+        isForwarded: {
+            type: Boolean,
+            default: false,
+        },
+        reactions: {
+            type: [reactionSchema],
+            default: [],
+        },
+        isEdited: {
+            type: Boolean,
+            default: false,
+        },
+        editedAt: {
+            type: Date,
+            default: null,
+        },
+        deletedFor: [
+            {
+                type: Schema.Types.ObjectId,
+                ref: "User",
+            },
+        ],
+        deletedForEveryone: {
+            type: Boolean,
+            default: false,
+        },
+        deletedAt: {
+            type: Date,
+            default: null,
         },
         deliveredTo: [
             {
